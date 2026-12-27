@@ -15,7 +15,10 @@ export type BafangUartMotorInfo = {
 };
 
 export function checkInfo(info: BafangUartMotorInfo): boolean {
-    if (info.serial_number.length < 3 || info.serial_number.length > 60) {
+    if (
+        info.serial_number.length > 0 &&
+        (info.serial_number.length < 3 || info.serial_number.length > 60)
+    ) {
         return false;
     }
     return true;

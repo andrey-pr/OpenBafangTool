@@ -44,6 +44,8 @@ export default class BafangUartMotor implements IConnection {
 
     private portBuffer: Uint8Array = new Uint8Array();
 
+    private pedal_work_mode: number = 10;
+
     constructor(port: string) {
         this.port = port;
         this.info = {
@@ -121,43 +123,47 @@ export default class BafangUartMotor implements IConnection {
 
     private processBuffer(): void {
         log.info(this.portBuffer);
-        if (this.portBuffer.length <= 2) {
-            return;
-        }
-        while (this.portBuffer.length > 0) {
-            if (this.portBuffer.length >= 3) {
-                if (
-                    this.portBuffer[2] ===
-                    ((this.portBuffer[0] + this.portBuffer[1]) & 0xff)
-                ) {
-                    log.info(
-                        'Received short-format package: ',
-                        this.portBuffer.slice(0, 3),
-                    );
-                    this.processWriteAnswerPacket(this.portBuffer.slice(0, 3));
-                    this.portBuffer = this.portBuffer.slice(3);
-                    continue;
-                }
+        while (this.portBuffer.length >= 3) {
+            const cmd = this.portBuffer[0];
+            const payloadLength = this.portBuffer[1];
+            if (
+                (ParameterCodes[cmd] !== undefined ||
+                    cmd === 0x01 ||
+                    cmd === 0x17) &&
+                this.portBuffer[2] === ((cmd + payloadLength) & 0xff)
+            ) {
+                log.info(
+                    'Received short-format package: ',
+                    this.portBuffer.slice(0, 3),
+                );
+                this.processWriteAnswerPacket(this.portBuffer.slice(0, 3));
+                this.portBuffer = this.portBuffer.slice(3);
+                continue;
+            }
+            if (payloadLength > 64) {
+                log.info('Received thrash byte: ', this.portBuffer.slice(0, 1));
+                this.portBuffer = this.portBuffer.slice(1);
+                continue;
+            }
+            const frameLength = payloadLength + 3;
+            if (this.portBuffer.length < frameLength) {
+                break;
             }
             let sum = 0;
-            this.portBuffer.slice(0, this.portBuffer[1] + 2).forEach((byte) => {
-                sum += byte;
-            });
+            for (let i = 0; i < payloadLength + 2; i++) {
+                sum += this.portBuffer[i];
+            }
             sum &= 0xff;
-            if (sum === this.portBuffer[this.portBuffer[1] + 2]) {
-                this.processPacket(
-                    this.portBuffer.slice(0, this.portBuffer[1] + 3),
-                );
-                log.info(
-                    'Received usual format package: ',
-                    this.portBuffer.slice(0, this.portBuffer[1] + 3),
-                );
-                this.portBuffer = this.portBuffer.slice(this.portBuffer[1] + 3);
+            // Some BBS02 controllers (e.g. HZXT/SZZ9) compute parameter-read checksums as
+            // (code + sum(data) + 2) & 0xff instead of (code + length + sum(data)) & 0xff.
+            const variantSum = (sum - payloadLength + 2) & 0xff;
+            const checksum = this.portBuffer[payloadLength + 2];
+            if (checksum === sum || checksum === variantSum) {
+                const packet = this.portBuffer.slice(0, frameLength);
+                this.processPacket(packet);
+                log.info('Received usual format package: ', packet);
+                this.portBuffer = this.portBuffer.slice(frameLength);
             } else {
-                if (this.portBuffer.length < this.portBuffer[1] + 3) {
-                    break;
-                }
-
                 log.info('Received thrash byte: ', this.portBuffer.slice(0, 1));
                 this.portBuffer = this.portBuffer.slice(1);
             }
@@ -229,6 +235,7 @@ export default class BafangUartMotor implements IConnection {
                 this.pedal_parameters.pedal_start_current = data[3];
                 this.pedal_parameters.pedal_slow_start_mode = data[4];
                 this.pedal_parameters.pedal_signals_before_start = data[5];
+                this.pedal_work_mode = data[6];
                 this.pedal_parameters.pedal_time_to_stop = data[7] * 10;
                 this.pedal_parameters.pedal_current_decay = data[8];
                 this.pedal_parameters.pedal_stop_decay = data[9] * 10;
@@ -271,7 +278,7 @@ export default class BafangUartMotor implements IConnection {
                 success = false;
                 ready = true;
             },
-            (responsePath: string, data: Uint8Array) => {
+            (responsePath: string, data: Buffer) => {
                 if (responsePath === this.port) {
                     this.portBuffer = new Uint8Array([
                         ...Array.from(this.portBuffer),
@@ -443,11 +450,10 @@ export default class BafangUartMotor implements IConnection {
             this.basic_parameters.assist_profiles[7].speed_limit,
             this.basic_parameters.assist_profiles[8].speed_limit,
             this.basic_parameters.assist_profiles[9].speed_limit,
-            this.basic_parameters.wheel_diameter * 2,
+            Math.round(this.basic_parameters.wheel_diameter * 2),
             ((this.basic_parameters.speedmeter_type & 0b11) << 6) +
                 (this.basic_parameters.magnets_per_wheel_rotation & 0b111111),
         ]);
-        const workMode = 10;
         const pedalParametersPacket: Uint8Array = new Uint8Array([
             this.pedal_parameters.pedal_type,
             this.pedal_parameters.pedal_assist_level,
@@ -455,25 +461,30 @@ export default class BafangUartMotor implements IConnection {
             this.pedal_parameters.pedal_start_current,
             this.pedal_parameters.pedal_slow_start_mode,
             this.pedal_parameters.pedal_signals_before_start,
-            workMode,
-            this.pedal_parameters.pedal_time_to_stop / 10,
+            this.pedal_work_mode,
+            Math.round(this.pedal_parameters.pedal_time_to_stop / 10),
             this.pedal_parameters.pedal_current_decay,
-            this.pedal_parameters.pedal_stop_decay / 10,
+            Math.round(this.pedal_parameters.pedal_stop_decay / 10),
             this.pedal_parameters.pedal_keep_current,
         ]);
         const throttleParametersPacket: Uint8Array = new Uint8Array([
-            this.throttle_parameters.throttle_start_voltage * 10,
-            this.throttle_parameters.throttle_end_voltage * 10,
+            Math.round(this.throttle_parameters.throttle_start_voltage * 10),
+            Math.round(this.throttle_parameters.throttle_end_voltage * 10),
             this.throttle_parameters.throttle_mode,
             this.throttle_parameters.throttle_assist_level,
             this.throttle_parameters.throttle_speed_limit,
             this.throttle_parameters.throttle_start_current,
         ]);
-        const request = [
-            BafangUartMotor.prepareWritePackage(
-                new Uint8Array([0x17, 0x01]),
-                BafangUartMotor.stringToHex(this.info.serial_number),
-            ),
+        const request: Uint8Array[] = [];
+        if (this.info.serial_number.length >= 3) {
+            request.push(
+                BafangUartMotor.prepareWritePackage(
+                    new Uint8Array([0x17, 0x01]),
+                    BafangUartMotor.stringToHex(this.info.serial_number),
+                ),
+            );
+        }
+        request.push(
             BafangUartMotor.prepareWritePackage(
                 new Uint8Array([0x16, 0x52]),
                 basicParametersPacket,
@@ -486,13 +497,13 @@ export default class BafangUartMotor implements IConnection {
                 new Uint8Array([0x16, 0x54]),
                 throttleParametersPacket,
             ),
-        ];
+        );
         const port = this.port;
         function sendRequest(i: number): void {
             log.info('Sent write package: ', request[i]);
             writeToPort(port, Buffer.from(request[i])).then();
             if (i !== request.length - 1) {
-                setTimeout(sendRequest, 300, i + 1);
+                setTimeout(sendRequest, 400, i + 1);
             }
         }
         sendRequest(0);
