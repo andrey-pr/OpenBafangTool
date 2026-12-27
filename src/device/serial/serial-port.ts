@@ -23,7 +23,12 @@ export function openPort(
     ports[path] = new SerialPort({ path, baudRate, autoOpen: false });
     ports[path]?.open(onError);
     ports[path]?.on('open', onOpen);
-    ports[path]?.on('readable', () => onData(path, ports[path]?.read()));
+    ports[path]?.on('readable', () => {
+        const chunk = ports[path]?.read();
+        if (chunk) {
+            onData(path, chunk);
+        }
+    });
 }
 
 export async function writeToPort(
